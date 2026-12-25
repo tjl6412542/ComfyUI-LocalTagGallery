@@ -1,0 +1,56 @@
+name: Publish to Comfy Registry
+on:
+  workflow_dispatch:
+    inputs:
+      publisher_id:
+        description: Registered Comfy publisher ID (without the @ prefix)
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: comfy-registry-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.repository == 'tjl6412542/ComfyUI-LocalTagGallery'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set the publisher in the release package
+        env:
+          PUBLISHER_ID: ${{ inputs.publisher_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, tomllib
+          from pathlib import Path
+          publisher = os.environ['PUBLISHER_ID'].strip()
+          if not re.fullmatch(r'[a-zA-Z0-9_-]+', publisher):
+              raise ValueError('Enter a registered publisher ID without @')
+          path = Path('pyproject.toml')
+          text = path.read_text(encoding='utf-8')
+          current = tomllib.loads(text)['tool']['comfy'].get('PublisherId')
+          if current and current != publisher:
+              raise ValueError('Publisher does not match pyproject.toml')
+          if not current:
+              text = text.replace('[tool.comfy]\n', '[tool.comfy]\nPublisherId = ' + json.dumps(publisher) + '\n')
+              path.write_text(text, encoding='utf-8')
+          assert tomllib.loads(text)['tool']['comfy']['PublisherId'] == publisher
+          PY
+      - name: Install Comfy CLI in an isolated environment
+        run: |
+          python3 -m venv "$RUNNER_TEMP/comfy-cli"
+          "$RUNNER_TEMP/comfy-cli/bin/python" -m pip install comfy-cli==1.33.0
+          "$RUNNER_TEMP/comfy-cli/bin/comfy" --skip-prompt --no-enable-telemetry env
+      - name: Publish this version
+        env:
+          REGISTRY_ACCESS_TOKEN: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
+        run: |
+          if [ -z "$REGISTRY_ACCESS_TOKEN" ]; then
+            echo 'Add the REGISTRY_ACCESS_TOKEN repository secret first.' >&2
+            exit 1
+          fi
+          "$RUNNER_TEMP/comfy-cli/bin/comfy" node publish --token "$REGISTRY_ACCESS_TOKEN"
