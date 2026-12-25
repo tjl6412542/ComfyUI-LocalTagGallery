@@ -1,0 +1,13 @@
+[project]
+name = "comfyui-local-tag-gallery"
+version = "0.1.0"
+description = "Browse local image libraries in ComfyUI and send a selected image and its matching TXT caption to your workflow. Chinese UI for Windows."
+license = { file = "LICENSE" }
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/tjl6412542/ComfyUI-LocalTagGallery"
+
+[tool.comfy]
+DisplayName = "Local Tag Gallery · 本地标签画廊"
+# Set the registered PublisherId before publishing to Comfy Registry.
