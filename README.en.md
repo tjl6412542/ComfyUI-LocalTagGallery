@@ -22,7 +22,8 @@ git clone https://github.com/tjl6412542/ComfyUI-LocalTagGallery.git
 | --- | --- |
 | 放大浏览 | Expand the gallery. Press Escape to return. |
 | 仅带 TXT | Show images with a nonzero-size TXT sidecar. A valid caption is required for execution. |
-| 随机一组 | Sample up to 48 images from the current folder and its descendants. |
+| 全部图库 · 随机 | The default view mixes up to 48 images evenly across indexed libraries, including subfolders. A saved subfolder reopens at its saved page. |
+| 随机一组 | Draw a fresh batch without changing the selection. Choose a specific library for ordered pages, folder filtering and sampling within that folder. |
 | 更新索引 | Rebuild the current library after adding, moving or removing files. For caption edits, reselect the image. |
 | 选图即运行 | Queue the entire current workflow on manual selection. Off by default and never saved. |
 

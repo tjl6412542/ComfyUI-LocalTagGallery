@@ -16,6 +16,44 @@ async function request(action, query={}, options={}) {
     return data;
 }
 
+const MIXED = '*';
+const GROUP_SIZE = 48;
+
+function shuffle(items) {
+    for (let i = items.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [items[i], items[j]] = [items[j], items[i]];
+    }
+    return items;
+}
+
+async function mixedGroup(entries, tagged) {
+    const ready = entries.filter(entry => entry.ready);
+    const results = await Promise.allSettled(ready.map(entry =>
+        request('list', {library:entry.id, folder:'', tagged, shuffle:'1'})
+    ));
+    const pools = [];
+    let total = 0;
+    results.forEach((result, i) => {
+        if (result.status !== 'fulfilled') return;
+        const {items, version, total:count} = result.value;
+        total += count;
+        const {id, root} = ready[i];
+        pools.push(items.map(([file, hasText]) => [file, hasText, id, version, root]));
+    });
+    if (!pools.length) throw results[0].reason;
+    // Round-robin keeps small libraries visible. A depleted pool yields its slots to the others.
+    shuffle(pools);
+    const items = [];
+    for (let i = 0; items.length < Math.min(total, GROUP_SIZE) && i < GROUP_SIZE; i++) {
+        for (const pool of pools) {
+            if (pool[i]) items.push(pool[i]);
+            if (items.length === GROUP_SIZE) break;
+        }
+    }
+    return {items:shuffle(items), total, skipped:entries.length - pools.length};
+}
+
 function createGallery(node, inputName) {
     const host = document.createElement('div');
     host.className = 'ltg-host';
@@ -49,6 +87,8 @@ function createGallery(node, inputName) {
     const name = el('.ltg-name'), text = el('textarea'), path = by('path'), folder = by('folder');
     const page = by('page'), paired = by('paired');
     const libraries = by('library');
+    let entries = [], pickedLibrary = '';
+    const refreshTitle = by('refresh').title, pathHint = path.placeholder;
     let active = 'default', epoch = 0;
     let base = '', version = '', current = 1, pages = 1, value = '', picked = '', seq = 0, listSeq = 0;
     let removed = false, pollTimer, widget, submitting = false;
@@ -66,11 +106,11 @@ function createGallery(node, inputName) {
         app.extensionManager?.workflow?.activeWorkflow?.changeTracker?.checkState?.();
     }
     function mark() {
-        for(const b of grid.children) b.setAttribute('aria-pressed', String(b.dataset.file === picked));
+        for(const b of grid.children) b.setAttribute('aria-pressed', String(b.dataset.file === picked && b.dataset.library === pickedLibrary));
     }
     function clear(notify=true) {
         ++seq;
-        value = picked = text.value = '';
+        value = picked = pickedLibrary = text.value = '';
         focus.hidden = true;
         focus.removeAttribute('src');
         name.textContent = '点击图片读取同名 TXT'; name.title = '';
@@ -78,15 +118,14 @@ function createGallery(node, inputName) {
         mark();
         if (notify) changed();
     }
-    async function select(file, saved=null, manual=false) {
+    async function select(file, library, stamp, saved=null, manual=false) {
         if (manual && submitting) return;
-        const library = saved?.library ?? active;
         const run = manual && by('auto').checked;
         clear(false);
         const token = seq;
-        picked = file;
+        picked = file; pickedLibrary = library;
         name.textContent = file.split('/').pop(); name.title = file;
-        focus.src = thumb(file,version,library); focus.hidden = false;
+        focus.src = thumb(file,stamp,library); focus.hidden = false;
         text.value = '正在读取…';
         mark();
         try {
@@ -122,8 +161,7 @@ function createGallery(node, inputName) {
         try {
             const item = JSON.parse(raw || '{}');
             if (typeof item.file === 'string' && item.file) {
-                active = item.library ?? 'default';
-                void select(item.file,{...item,library:active});
+                void select(item.file, item.library ?? 'default', '', item);
             }
         } catch { message('无法恢复选择，请重新选图。',true); }
     }
@@ -133,33 +171,43 @@ function createGallery(node, inputName) {
     }
     async function load(target=1, random=false) {
         const id = ++listSeq;
-        const dir = folder.value;
+        const dir = folder.value, mixed = active === MIXED;
+        const tagged = paired.checked ? '1' : '0';
         try {
-            const data = await request('list',{library:active,folder:dir,page:target,tagged:paired.checked?'1':'0',shuffle:random?'1':'0'});
+            const data = mixed ? await mixedGroup(entries, tagged) : await request('list', {
+                library:active, folder:dir, page:target, tagged, shuffle:random?'1':'0',
+            });
             if (id !== listSeq || removed) return;
-            if(!pollTimer) message();
-            version = data.version; pages = data.pages; current = data.page;
-            node.properties.localTagView = {library:active, folder:dir, page:current, paired:paired.checked};
-            updatePath();
-            page.value = String(current); page.max = String(pages);
-            el('.ltg-pages').textContent = '/ ' + fmt(pages) + ' 页';
-            el('.ltg-count').textContent = fmt(data.total)+' 张'+(random?'  ·  随机抽取':'  ·  包含子目录');
-            by('prev').disabled = current<=1; by('next').disabled = current>=pages;
+            if (!pollTimer) message();
+            if (mixed) {
+                node.properties.localTagView = {paired:paired.checked};
+                el('.ltg-count').textContent = fmt(data.total)+' 张  ·  跨库随机';
+                if (data.skipped) message(`已跳过 ${data.skipped} 个未就绪的图库，切换到该图库可更新索引。`);
+            } else {
+                version = data.version; pages = data.pages; current = data.page;
+                node.properties.localTagView = {library:active, folder:dir, page:current, paired:paired.checked};
+                updatePath();
+                page.value = String(current); page.max = String(pages);
+                el('.ltg-pages').textContent = '/ ' + fmt(pages) + ' 页';
+                el('.ltg-count').textContent = fmt(data.total)+' 张'+(random?'  ·  随机抽取':'  ·  包含子目录');
+                by('prev').disabled = current<=1; by('next').disabled = current>=pages;
+            }
             const frag = document.createDocumentFragment();
-            for (const [file,hasText] of data.items) {
+            for (const [file,hasText,library=active,stamp=version,source] of data.items) {
                 const b = document.createElement('button');
-                b.className = 'ltg-card'; b.dataset.file = file; b.title = file;
+                b.className = 'ltg-card'; b.dataset.file = file; b.dataset.library = library;
+                b.title = source ? `${source}\\${file.replaceAll('/', '\\')}` : file;
                 b.setAttribute('aria-label', file.split('/').pop());
                 const img = document.createElement('img'); img.loading='lazy'; img.decoding='async'; img.alt='';
                 const badge = document.createElement('span'); badge.textContent = hasText?'TXT':'无 TXT';
                 if(!hasText) b.classList.add('ltg-missing');
                 img.onload = () => b.classList.add('ltg-ready');
                 img.onerror = () => {badge.textContent='无法预览'; b.classList.add('ltg-missing');};
-                img.src = thumb(file, version, active);
-                b.append(img,badge); b.onclick=(event)=>select(file,null,event.isTrusted); frag.append(b);
+                img.src = thumb(file, stamp, library);
+                b.append(img,badge); b.onclick=(event)=>select(file,library,stamp,null,event.isTrusted); frag.append(b);
             }
             grid.replaceChildren(frag); mark(); el('.ltg-viewport').scrollTop=0;
-            if (!data.total) message('当前目录没有符合条件的图片，可以取消「仅带 TXT」。');
+            if (!data.total) message(paired.checked ? '暂无符合条件的图片，可以取消「仅带 TXT」。' : '暂无图片，请选择图库并更新索引。');
         } catch(err) { if(id===listSeq) message(err.message,true); }
     }
     function setBusy(busy) {
@@ -204,12 +252,14 @@ function createGallery(node, inputName) {
         active = view.library ?? 'default';
         grid.replaceChildren(); folder.replaceChildren(); setBusy(true);
         el('.ltg-count').textContent='';el('.ltg-pages').textContent='';
-        path.value = base = ''; by('refresh').disabled=true;
-        if(reset){node.properties.localTagView={...view,library:active};changed();}
+        path.value = path.title = base = ''; by('refresh').disabled=true;
+        by('refresh').title = refreshTitle; path.placeholder = pathHint;
+        el('.ltg-pager').hidden = folder.hidden = false;
+        if(reset){node.properties.localTagView=active === MIXED ? {paired:view.paired} : {...view,library:active};changed();}
         try {
             const data = await request('libraries');
             if(removed || token!==epoch) return;
-            const entries = data.libraries;
+            entries = data.libraries;
             if (!entries.length) {
                 libraries.replaceChildren(new Option('尚未添加图库', ''));
                 libraries.disabled = true;
@@ -219,6 +269,19 @@ function createGallery(node, inputName) {
             libraries.disabled = false;
             if (active === 'default' && !picked) active = entries[0].id;
             libraries.replaceChildren(...entries.map(item=>new Option(item.root,item.id)));
+            libraries.prepend(new Option('全部图库 · 随机', MIXED));
+            if (active === MIXED && !entries.some(entry=>entry.ready)) active = entries[0].id;
+            if (active === MIXED) {
+                libraries.value = MIXED;
+                libraries.title = '从全部已建索引的图库随机抽取，选择具体图库可按目录翻页';
+                el('.ltg-pager').hidden = folder.hidden = true;
+                by('refresh').title = '请先切换到要更新索引的图库';
+                path.placeholder = '随机浏览全部子目录，粘贴完整路径可进入指定文件夹';
+                paired.checked = view.paired !== false;
+                paired.disabled = by('shuffle').disabled = false;
+                await load();
+                return;
+            }
             const entry=entries.find(item=>item.id===active);
             if(!entry){
                 libraries.prepend(new Option('请添加原图库',active));libraries.value=active;
@@ -255,7 +318,7 @@ function createGallery(node, inputName) {
         if (!q) {updatePath();return;}
         const match=Array.from(folder.options).find(o=>norm(base+'/'+o.value)===q || norm(o.value)===q);
         if(match){folder.value=match.value;folder.onchange();return;}
-        const option=Array.from(libraries.options).filter(o=>o.value && (q===norm(o.text)||q.startsWith(norm(o.text)+'/')))
+        const option=Array.from(libraries.options).filter(o=>o.value && o.value !== MIXED && (q===norm(o.text)||q.startsWith(norm(o.text)+'/')))
             .sort((a,b)=>b.text.length-a.text.length)[0];
         if(option) {
             const sub=raw.replaceAll('\\','/').slice(option.text.length).replace(/^\/+|\/+$/g,'');
@@ -325,7 +388,7 @@ function createGallery(node, inputName) {
     node.onRemoved=function(...args){closePicker();by('auto').checked=false;removed=true;clearTimeout(pollTimer);return previous?.apply(this,args);};
     queueMicrotask(()=>{
         const view = node.properties?.localTagView || {};
-        if(!removed) init(picked ? {...view,library:active} : view);
+        if(!removed) init(view.folder ? view : {library:MIXED, paired:view.paired});
     });
     return {widget,minWidth:540,minHeight:520};
 }
